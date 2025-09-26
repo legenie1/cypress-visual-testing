@@ -1,0 +1,135 @@
+name: Visual Regression Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  visual-tests:
+    runs-on: ubuntu-latest
+    
+    strategy:
+      matrix:
+        browser: [chrome, firefox]
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          
+      - name: Install dependencies
+        run: npm ci
+        
+      - name: Build application
+        run: npm run build
+        
+      - name: Start preview server
+        run: |
+          npm run preview &
+          npx wait-on http://localhost:4173
+        
+      - name: Run visual regression tests
+        run: npm run test:visual
+        env:
+          CYPRESS_BROWSER: ${{ matrix.browser }}
+          
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: visual-test-results-${{ matrix.browser }}
+          path: |
+            cypress/screenshots/
+            cypress/videos/
+            cypress/snapshots/__diff_output__/
+          retention-days: 30
+          
+      - name: Upload snapshots on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: visual-diffs-${{ matrix.browser }}
+          path: cypress/snapshots/__diff_output__/
+          retention-days: 30
+          
+      - name: Comment PR with visual diffs
+        if: failure() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            
+            const diffPath = 'cypress/snapshots/__diff_output__';
+            
+            if (fs.existsSync(diffPath)) {
+              const files = fs.readdirSync(diffPath);
+              const diffFiles = files.filter(f => f.endsWith('.png')).slice(0, 5); // Limit to 5 files
+              
+              if (diffFiles.length > 0) {
+                let comment = `## 🎨 Visual Regression Test Failures\n\n`;
+                comment += `Visual differences detected in **${{ matrix.browser }}**:\n\n`;
+                
+                diffFiles.forEach(file => {
+                  comment += `- \`${file}\`\n`;
+                });
+                
+                comment += `\n📸 **${diffFiles.length}** visual difference(s) found`;
+                
+                if (files.length > 5) {
+                  comment += ` (showing first 5 of ${files.length} total)`;
+                }
+                
+                comment += `\n\n💡 Download the \`visual-diffs-${{ matrix.browser }}\` artifact to see the detailed comparison images.`;
+                comment += `\n\n🔧 To update snapshots if changes are intentional, run: \`npm run test:visual:update\``;
+                
+                github.rest.issues.createComment({
+                  issue_number: context.issue.number,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  body: comment
+                });
+              }
+            }
+
+  # Job to check if snapshots need updating
+  snapshot-check:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          
+      - name: Check for snapshot changes
+        run: |
+          CHANGED_SNAPSHOTS=$(git diff --name-only origin/main...HEAD | grep -E "cypress/snapshots/.*\\.png$" | wc -l)
+          
+          if [ $CHANGED_SNAPSHOTS -gt 0 ]; then
+            echo "::notice::🔄 $CHANGED_SNAPSHOTS snapshot(s) updated in this PR"
+            
+            # Create a comment about updated snapshots
+            cat >> $GITHUB_STEP_SUMMARY << EOF
+          ## 📸 Visual Snapshots Updated
+          
+          This PR updates **$CHANGED_SNAPSHOTS** visual snapshot(s).
+          
+          ### Changed Files:
+          \`\`\`
+          $(git diff --name-only origin/main...HEAD | grep -E "cypress/snapshots/.*\.png$")
+          \`\`\`
+          
+          ✅ These changes have been intentionally updated
+          EOF
+          else
+            echo "::info::No snapshot changes detected"
+          fi
